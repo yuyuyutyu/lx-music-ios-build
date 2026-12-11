@@ -1,0 +1,135 @@
+name: Build iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: iOS Release (unsigned)
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      NO_FLIPPER: 1
+      IOS_SCHEME: LxMusicMobile
+      IOS_WORKSPACE: ios/LxMusicMobile.xcworkspace
+      IOS_BUNDLE_IDENTIFIER: com.qcan.lxmusic
+      DERIVED_DATA_PATH: build/DerivedData
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Install JS dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install CocoaPods
+        run: gem install cocoapods -v 1.16.2 --no-document
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          pod --version
+
+      - name: Pod install (builds LXLibFLAC xcframework)
+        shell: bash
+        run: |
+          cd ios
+          pod install --repo-update 2>&1 | tail -n 60
+
+      - name: Read versions
+        shell: bash
+        run: |
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          PACKAGE_VERSION_CODE=$(node -p "require('./package.json').versionCode || 1")
+          echo "PACKAGE_VERSION=$PACKAGE_VERSION" >> "$GITHUB_ENV"
+          echo "PACKAGE_VERSION_CODE=$PACKAGE_VERSION_CODE" >> "$GITHUB_ENV"
+          echo "version=$PACKAGE_VERSION code=$PACKAGE_VERSION_CODE"
+
+      - name: Build unsigned app
+        shell: bash
+        run: |
+          mkdir -p build
+          set -o pipefail
+          xcodebuild \
+            -workspace "$IOS_WORKSPACE" \
+            -scheme "$IOS_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED_DATA_PATH" \
+            PRODUCT_BUNDLE_IDENTIFIER="$IOS_BUNDLE_IDENTIFIER" \
+            MARKETING_VERSION="$PACKAGE_VERSION" \
+            CURRENT_PROJECT_VERSION="$PACKAGE_VERSION_CODE" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            clean build 2>&1 | tee build/xcodebuild.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)|Compiling .*\\.(m|mm|cpp|swift)" | tail -n 200
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            echo "===== FAILED rc=$rc, tail of log ====="
+            grep -n -C 3 "error:" build/xcodebuild.log | head -150 || true
+            tail -n 60 build/xcodebuild.log
+            exit "$rc"
+          fi
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -e
+          APP_PATH="$(find "$DERIVED_DATA_PATH/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit)"
+          echo "APP_PATH=$APP_PATH"
+          test -n "$APP_PATH"
+          echo "--- bundle ---"
+          ls -la "$APP_PATH"
+          echo "--- Info.plist ---"
+          plutil -p "$APP_PATH/Info.plist"
+          echo "--- arch ---"
+          lipo -info "$APP_PATH/LxMusicMobile"
+          file "$APP_PATH/main.jsbundle"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          rm -rf build/Payload/*.app/_CodeSignature
+          chmod 755 build/Payload/*.app/LxMusicMobile
+          cd build
+          NAME="LxMusic_v${PACKAGE_VERSION}_ios_unsigned.ipa"
+          zip -qry "$NAME" Payload
+          ls -la "$NAME"
+          shasum -a 256 "$NAME" | tee sha256.txt
+          du -h "$NAME"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LxMusic-unsigned-ipa
+          path: |
+            build/LxMusic_*_ios_unsigned.ipa
+            build/sha256.txt
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
